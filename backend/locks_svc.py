@@ -1,13 +1,11 @@
 """行级争用锁与变更留痕（出清台编辑互斥）。"""
 from __future__ import annotations
 
-from typing import Annotated
-
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_dispatcher, require_user
-from db import connect, now_iso, write_audit
+from db import MUTEX_LOCK_KEY, connect, now_iso, write_audit
 
 router = APIRouter(tags=["locks"])
 
@@ -30,6 +28,9 @@ def list_locks(authorization: AuthHeader):
 @router.post("/api/locks/acquire")
 def acquire(body: LockIn, authorization: AuthHeader):
     user = require_dispatcher(authorization)
+    # 改报出清互斥为本时段专用占位键，只许改报/出清两端在写事务内占用
+    if body.lock_key.startswith(MUTEX_LOCK_KEY):
+        raise HTTPException(409, "改报出清互斥为内部占位键，不可经锁接口占用")
     with connect() as conn:
         busy = conn.execute(
             "SELECT holder FROM row_locks WHERE lock_key=?", (body.lock_key,)

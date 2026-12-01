@@ -17,6 +17,18 @@ export const bidCurvesView = `
       </div>
     </article>
   </div>
+  <div class="bid-clearance" v-if="board">
+    <h3>报价段批文与出清升降</h3>
+    <div class="clearance-row">
+      <span>报价段批文</span>
+      <strong>{{ bidClearance.batch_note }}</strong>
+    </div>
+    <div class="clearance-row">
+      <span>出清升降</span>
+      <strong :class="'tone-' + bidClearance.clear_tone">{{ bidClearance.clear_note }}</strong>
+    </div>
+    <p class="hint">批文在途与正式出清互斥，本区只述状态，不作放行高亮。</p>
+  </div>
   <form v-if="canTrade" class="bid-form" @submit.prevent="submitBid">
     <h4>追加报价段</h4>
     <input v-model="bidForm.unit_code" placeholder="机组编码"/>

@@ -6,10 +6,13 @@ export const clearingBoardView = `
       <option v-for="p in periods" :key="p.id" :value="p.id">{{ p.trade_date }} {{ p.period_code }}</option>
     </select>
     <button class="btn accent" v-if="canDispatch" @click="doCloseGate">关申报闸</button>
-    <button class="btn" v-if="canDispatch" @click="doFormalRun">正式出清</button>
+    <button class="btn" v-if="canDispatch" :disabled="board && board.gate_display && !board.gate_display.formal_clear_allowed" @click="doFormalRun">正式出清</button>
     <button class="btn ghost" v-if="canDispatch" @click="doTrialRun">试算出清</button>
     <button class="btn" v-if="canDispatch" @click="doSealLatest">封存最近快照</button>
   </div>
+  <p class="flash err" v-if="board && board.gate_display && board.gate_display.tone === 'conflict'">
+    {{ board.gate_display.label }}（互斥键持有人：{{ board.gate_display.mutex_holder }}）
+  </p>
   <div class="kpi-grid" v-if="board">
     <motion-card v-for="k in boardKpis" :key="k.label" :label="k.label" :value="k.value"/>
   </div>

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,21 @@ DATA = ROOT / "data"
 DB_PATH = DATA / "gridclear.db"
 FIXTURES = ROOT / "fixtures"
 FRONTEND = ROOT / "frontend"
+
+# 并发段占位键：闸开改报与正式出清共用，按交割时段分键，败方只记争用痕
+MUTEX_LOCK_KEY = "改报出清互斥"
+
+
+def lease_holder(side: str, user: str) -> str:
+    """互斥租约标识：同一用户的两笔并发请求也不可重入同一占位。"""
+    import uuid
+
+    return f"{side}:{user}:{uuid.uuid4().hex[:8]}"
+
+
+def mutex_key(period_id: int) -> str:
+    return f"{MUTEX_LOCK_KEY}:{period_id}"
+
 
 PRODUCT_META: dict[str, Any] = {
     "product": PRODUCT,
@@ -28,6 +45,34 @@ def connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def connect_write() -> sqlite3.Connection:
+    """写事务专用连接：关闭隐式事务，由 write_tx 显式 BEGIN IMMEDIATE。"""
+    conn = connect()
+    conn.isolation_level = None
+    return conn
+
+
+def write_tx(conn: sqlite3.Connection):
+    """BEGIN IMMEDIATE：闸态读取、锁占位与跨表落库处于同一写事务。"""
+    return _ImmediateTx(conn)
+
+
+class _ImmediateTx:
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def __enter__(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.conn.commit()
+        else:
+            self.conn.rollback()
+        return False
 
 
 def sha_password(password: str) -> str:
@@ -438,6 +483,136 @@ def gate_is_closed(conn: sqlite3.Connection, period_id: int) -> bool:
         "SELECT state FROM gate_states WHERE period_id=?", (period_id,)
     ).fetchone()
     return bool(row and row["state"] == "closed")
+
+
+def _mutex_row(conn: sqlite3.Connection, key: str) -> dict | None:
+    """读占位键；已过 TTL 的残锁视为空闲。"""
+    from datetime import datetime
+
+    row = conn.execute(
+        "SELECT lock_key,holder,acquired_at,ttl_seconds FROM row_locks WHERE lock_key=?",
+        (key,),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        acquired = datetime.fromisoformat(row["acquired_at"])
+    except (TypeError, ValueError):
+        return dict(row)
+    if (datetime.now() - acquired).total_seconds() > row["ttl_seconds"]:
+        return None
+    return dict(row)
+
+
+def mutex_holder(conn: sqlite3.Connection, key: str) -> str | None:
+    row = _mutex_row(conn, key)
+    return row["holder"] if row else None
+
+
+def acquire_mutex(
+    conn: sqlite3.Connection, key: str, holder: str, ttl_seconds: int = 300
+) -> tuple[bool, str | None]:
+    """在 write_tx 内原子占位；失败返回 (False, 现持有人)，不写业务表。"""
+    busy = _mutex_row(conn, key)
+    if busy and busy["holder"] != holder:
+        return False, busy["holder"]
+    conn.execute(
+        """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
+           VALUES (?,?,?,?)
+           ON CONFLICT(lock_key) DO UPDATE SET holder=excluded.holder,
+             acquired_at=excluded.acquired_at, ttl_seconds=excluded.ttl_seconds""",
+        (key, holder, now_iso(), ttl_seconds),
+    )
+    return True, None
+
+
+def claim_mutex(key: str, holder: str, ttl_seconds: int = 300) -> tuple[bool, str | None]:
+    """独立短事务占位：先于业务事务取得互斥，供对方快速拒写。"""
+    conn = connect_write()
+    try:
+        with write_tx(conn):
+            return acquire_mutex(conn, key, holder, ttl_seconds)
+    finally:
+        conn.close()
+
+
+def drop_mutex(key: str, holder: str) -> bool:
+    conn = connect_write()
+    try:
+        with write_tx(conn):
+            return release_mutex(conn, key, holder)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def mutex_guard(key: str, holder: str, ttl_seconds: int = 300):
+    """占位-执行-释放：yield (ok, 现持有人)；失败时持有人供调用方落争用痕。
+
+    另设看门狗：业务写若越过 TTL，执行中自动续约，避免临尾被对方抢入。
+    """
+    ok, busy = claim_mutex(key, holder, ttl_seconds)
+    if not ok:
+        yield (False, busy)
+        return
+    stop = threading.Event()
+
+    def _keep_alive() -> None:
+        conn = connect_write()
+        try:
+            while not stop.wait(max(1, ttl_seconds // 3)):
+                with write_tx(conn):
+                    conn.execute(
+                        "UPDATE row_locks SET acquired_at=? WHERE lock_key=? AND holder=?",
+                        (now_iso(), key, holder),
+                    )
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    dog = threading.Thread(target=_keep_alive, daemon=True)
+    dog.start()
+    try:
+        yield (True, None)
+    finally:
+        stop.set()
+        dog.join(5)
+        drop_mutex(key, holder)
+
+
+def release_mutex(conn: sqlite3.Connection, key: str, holder: str) -> bool:
+    cur = conn.execute(
+        "DELETE FROM row_locks WHERE lock_key=? AND holder=?", (key, holder)
+    )
+    return cur.rowcount > 0
+
+
+def gate_display(conn: sqlite3.Connection, period_id: int, state: str) -> dict[str, Any]:
+    """交易日历/看板共用的闸态口径，避免把闸开改报映成可出清。"""
+    holder = mutex_holder(conn, mutex_key(period_id))
+    bid_in_flight = bool(holder and holder.startswith("bid:"))
+    clear_in_flight = bool(holder and holder.startswith("clear:"))
+    if state == "closed" and not bid_in_flight and not clear_in_flight:
+        label, allowed, tone = "已关闸·可出清", True, "closed"
+    elif state == "closed" and clear_in_flight:
+        label, allowed, tone = "正式出清在途·禁出清", False, "conflict"
+    elif state == "closed":
+        label, allowed, tone = "改报在途·禁出清", False, "conflict"
+    elif bid_in_flight:
+        label, allowed, tone = "闸开改报在途·禁出清", False, "conflict"
+    elif clear_in_flight:
+        label, allowed, tone = "正式出清在途·禁出清", False, "conflict"
+    else:
+        label, allowed, tone = "闸开申报中·禁出清", False, "open"
+    return {
+        "label": label,
+        "tone": tone,
+        "formal_clear_allowed": allowed,
+        "bid_edit_in_flight": bid_in_flight,
+        "clear_in_flight": clear_in_flight,
+        "mutex_holder": holder,
+    }
 
 
 def congestion_is_locked(conn: sqlite3.Connection, period_id: int) -> bool:

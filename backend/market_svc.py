@@ -5,9 +5,40 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_trader_or_dispatcher, require_user
-from db import connect, now_iso, write_audit
+from db import (
+    connect,
+    connect_write,
+    gate_display,
+    gate_is_closed,
+    lease_holder,
+    mutex_guard,
+    mutex_key,
+    now_iso,
+    write_audit,
+    write_tx,
+)
 
 router = APIRouter(tags=["market"])
+
+
+# 测试缝：改报批文已登记、落库前的在途窗口（生产环境为空操作）。
+bid_in_flight_hook = lambda: None
+
+
+def _writer():
+    return connect_write()
+
+
+class _GateClosedInFlight(Exception):
+    """占位在手期间闸被另一路关掉：改报侧整笔拒写。"""
+
+
+def _trace_conflict(user: str, key: str, side: str, holder: str | None) -> None:
+    with connect() as trace_conn:
+        write_audit(
+            trace_conn, user, "改报锁争用", key, {"side": side, "holder": holder}
+        )
+        trace_conn.commit()
 
 
 class BidSegmentIn(BaseModel):
@@ -38,7 +69,12 @@ def delivery_periods(authorization: AuthHeader):
                JOIN market_days md ON md.id=dp.market_day_id
                ORDER BY md.trade_date, dp.hour_start"""
         ).fetchall()
-    return {"items": [dict(r) for r in rows]}
+        items = []
+        for r in rows:
+            item = dict(r)
+            item["gate_display"] = gate_display(conn, r["id"], r["gate_state"])
+            items.append(item)
+    return {"items": items}
 
 
 @router.get("/api/market/participants")
@@ -81,19 +117,39 @@ def bids_for_period(period_id: int, authorization: AuthHeader):
 
 @router.post("/api/market/bids")
 def submit_bid(body: BidSegmentIn, authorization: AuthHeader):
+    """闸开改报价段：先占「改报出清互斥」再落库，与正式出清互斥。"""
     user = require_trader_or_dispatcher(authorization)
-    with connect() as conn:
-        if not conn.execute(
+    holder = lease_holder("bid", user)
+    key = mutex_key(body.period_id)
+    probe = connect()
+    try:
+        if not probe.execute(
             "SELECT id FROM delivery_periods WHERE id=?", (body.period_id,)
         ).fetchone():
             raise HTTPException(404, "交割时段不存在")
-        gate = conn.execute(
-            "SELECT state FROM gate_states WHERE period_id=?", (body.period_id,)
-        ).fetchone()
-        if gate and gate["state"] == "closed":
+        # 入口已关闸属普通闸门拒绝，不算争用，不留争用痕
+        if gate_is_closed(probe, body.period_id):
             raise HTTPException(409, "申报闸已关，不可再报")
-        conn.execute(
-            """INSERT INTO bid_segments(period_id,unit_code,segment_no,price_yuan_mwh,
+    finally:
+        probe.close()
+
+    try:
+        with mutex_guard(key, holder) as (ok, busy_holder):
+            if not ok:
+                _trace_conflict(user, key, "bid", busy_holder)
+                if busy_holder and busy_holder.startswith("bid:"):
+                    raise HTTPException(409, "改报出清互斥：另一笔改报在途，本笔整笔拒写")
+                raise HTTPException(409, "改报出清互斥：正式出清在途，改报整笔拒写")
+            # 占位已登记（批文在途），尚未落库：正是与关闸/正式出清的对打窗口
+            bid_in_flight_hook()
+            conn = _writer()
+            try:
+                with write_tx(conn):
+                    # 占位在手时复读闸态：窗口内被关闸则整笔拒写（甲路径）
+                    if gate_is_closed(conn, body.period_id):
+                        raise _GateClosedInFlight
+                    conn.execute(
+                        """INSERT INTO bid_segments(period_id,unit_code,segment_no,price_yuan_mwh,
                quantity_mwh,bid_status,submitted_by,submitted_at)
                VALUES (?,?,?,?,?,?,?,?)
                ON CONFLICT(period_id,unit_code,segment_no) DO UPDATE SET
@@ -101,19 +157,26 @@ def submit_bid(body: BidSegmentIn, authorization: AuthHeader):
                  quantity_mwh=excluded.quantity_mwh,
                  submitted_by=excluded.submitted_by,
                  submitted_at=excluded.submitted_at""",
-            (
-                body.period_id,
-                body.unit_code,
-                body.segment_no,
-                body.price_yuan_mwh,
-                body.quantity_mwh,
-                "submitted",
-                user,
-                now_iso(),
-            ),
-        )
-        write_audit(conn, user, "提交报价段", body.unit_code, body.model_dump())
-        conn.commit()
+                        (
+                            body.period_id,
+                            body.unit_code,
+                            body.segment_no,
+                            body.price_yuan_mwh,
+                            body.quantity_mwh,
+                            "submitted",
+                            user,
+                            now_iso(),
+                        ),
+                    )
+                    write_audit(
+                        conn, user, "提交报价段", body.unit_code, body.model_dump()
+                    )
+            finally:
+                conn.close()
+    except _GateClosedInFlight:
+        # 事务已回滚；留改报侧争用痕后再拒
+        _trace_conflict(user, key, "bid", "gate:closed-in-flight")
+        raise HTTPException(409, "申报闸已关，不可再报")
     return {"saved": True}
 
 
@@ -138,6 +201,7 @@ def period_dashboard(period_id: int, authorization: AuthHeader):
         gate = conn.execute(
             "SELECT state FROM gate_states WHERE period_id=?", (period_id,)
         ).fetchone()
+        gate_state = gate["state"] if gate else "open"
         lock = conn.execute(
             "SELECT locked FROM congestion_locks WHERE period_id=?", (period_id,)
         ).fetchone()
@@ -146,9 +210,11 @@ def period_dashboard(period_id: int, authorization: AuthHeader):
                WHERE period_id=? AND entry_kind='formal'""",
             (period_id,),
         ).fetchone()["s"]
+        display = gate_display(conn, period_id, gate_state)
     return {
         "period": dict(per),
-        "gate_state": gate["state"] if gate else "open",
+        "gate_state": gate_state,
+        "gate_display": display,
         "congestion_locked": bool(lock and lock["locked"]),
         "latest_snapshot": dict(snap) if snap else None,
         "formal_settlement_mwh": formal_sum,

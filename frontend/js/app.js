@@ -117,13 +117,38 @@ createApp({
       if (!board.value) return [];
       const snap = board.value.latest_snapshot;
       return [
-        { label: "申报闸", value: board.value.gate_state === "closed" ? "已关闸" : "开放" },
+        {
+          label: "申报闸",
+          value: board.value.gate_display
+            ? board.value.gate_display.label
+            : board.value.gate_state === "closed"
+              ? "已关闸"
+              : "开放",
+        },
         { label: "边际电价", value: snap ? snap.marginal_price : "—" },
         { label: "出清量 MWh", value: snap ? snap.total_cleared_mwh : "—" },
         { label: "快照状态", value: snap ? snap.snapshot_status : "无" },
         { label: "正式结算", value: board.value.formal_settlement_mwh + " MWh" },
         { label: "阻塞锁", value: board.value.congestion_locked ? "已锁定" : "未锁定" },
       ];
+    });
+
+    const bidClearance = computed(() => {
+      const display = board.value && board.value.gate_display;
+      const snap = board.value && board.value.latest_snapshot;
+      const inFlight = !!(display && display.bid_edit_in_flight);
+      return {
+        batch_note: inFlight ? "改报批文在途（已占互斥键）" : "无在途改报批文",
+        clear_note: display
+          ? display.formal_clear_allowed
+            ? "可正式出清（闸已关·无在途改报）"
+            : display.clear_in_flight
+              ? "正式出清在途，改报暂被拒写"
+              : "禁出清（闸未关或在途改报）"
+          : "状态未载入",
+        clear_tone: display && display.formal_clear_allowed ? "ok" : "muted",
+        snapshot: snap ? snap.snapshot_status : null,
+      };
     });
 
     const meritPolyline = computed(() => {
@@ -229,6 +254,8 @@ createApp({
 
     async function loadPeriodBoard() {
       if (!selectedPeriod.value) return;
+      const p = await api.periods();
+      periods.value = p.items;
       board.value = await api.dashboard(selectedPeriod.value);
     }
     async function loadRuns() {
@@ -257,7 +284,16 @@ createApp({
       participantRows.value = (await api.participants()).items;
     }
     async function loadAudits() {
-      auditRows.value = (await api.audits()).items;
+      const items = (await api.audits()).items;
+      auditRows.value = items.map((a) => {
+        let side = "";
+        try {
+          side = (JSON.parse(a.detail_json || "{}").side) || "";
+        } catch {
+          side = "";
+        }
+        return { ...a, detail_side: side ? side + " 路" : "" };
+      });
     }
 
     async function doCloseGate() {
@@ -326,9 +362,12 @@ createApp({
           ...bidForm.value,
         });
         flashOk("报价段已保存");
-        await loadBids();
       } catch (e) {
         flashErr(e);
+      } finally {
+        // 无论成败都回读批文与出清升降，避免假绿
+        await loadBids();
+        await loadPeriodBoard();
       }
     }
     function barWidth(qty) {
@@ -394,6 +433,7 @@ createApp({
       bids,
       bidGroups,
       bidForm,
+      bidClearance,
       ledger,
       filteredLedger,
       formalCount,

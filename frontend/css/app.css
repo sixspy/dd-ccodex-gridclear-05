@@ -594,3 +594,50 @@ select {
 .compact th {
   padding: 0.4rem 0.5rem;
 }
+/* 申报曲线·批文与出清升降同屏 */
+.bid-clearance {
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.bid-clearance h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+  color: var(--text-muted);
+}
+
+.clearance-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.2rem 0;
+  font-size: 0.88rem;
+}
+
+.clearance-row .tone-ok {
+  color: var(--accent);
+}
+
+.clearance-row .tone-muted {
+  color: var(--warn);
+}
+
+.period-chip .gate.conflict {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+/* 操作审计·改报锁争用留痕 */
+.audit-feed li.contended {
+  border-left: 3px solid var(--danger);
+  padding-left: 0.6rem;
+}
+
+.audit-feed li.contended .side {
+  color: var(--danger);
+  font-style: normal;
+  font-size: 0.78rem;
+}

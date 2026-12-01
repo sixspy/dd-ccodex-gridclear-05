@@ -8,7 +8,8 @@ export const calendarView = `
       <strong>{{ p.period_code }}</strong>
       <span>{{ p.hour_start }}–{{ p.hour_end }}</span>
       <span class="demand">{{ p.demand_mwh }} MWh</span>
-      <span class="gate" :class="p.gate_state">{{ p.gate_state }}</span>
+      <span class="gate" :class="p.gate_display ? p.gate_display.tone : p.gate_state">{{ p.gate_display ? p.gate_display.label : p.gate_state }}</span>
     </div>
   </div>
+  <p class="hint">闸开改报在途的时段一律显示“禁出清”，绿色只留给已关闸且无在途改报。</p>
 </section>`;
